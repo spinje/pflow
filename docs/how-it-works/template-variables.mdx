@@ -122,6 +122,8 @@ Even though `fetch.stdout` is a string containing JSON, the nested access `${fet
   This means shell commands that output JSON work directly with template variables — no manual `json.loads()` needed.
 </Tip>
 
+If you pass `${fetch.stdout}` as the entire value of an MCP tool parameter that accepts an integer or an object, pflow sends a JSON object as an object. If the parameter also accepts text, pflow keeps the original text.
+
 A reference rooted in a workflow input declared with a type other than `any` is never re-parsed. `${config.field}` reads a `- type: object` input directly, but JSON text held in a `- type: string` input stays text — `${text.field}` on it is a validation error (declare the input `object` instead).
 
 ## Workflow inputs

@@ -134,8 +134,7 @@ def _check_string_template_types(
 
 
 def _container_shape(type_name: str) -> str | None:
-    """``"object"``/``"array"`` for a dict/list target (generics by their outer type, as the
-    runtime's parse gate reads them; a union is never parsed), else ``None``."""
+    """Return the shape for a single dict/list target, including parameterized containers."""
     base = outer_base_type(type_name)
     if base not in CONTAINER_TYPES:
         return None
