@@ -76,6 +76,7 @@ The failed step runs **again** from the start (for a loop step: the failed itera
 
 - An **idempotent** failed step (an `llm` step) resumes silently — re-running is safe.
 - A **side-effecting** failed step (`shell` / `code` / `agent` / file operations / `mcp`; `http` too — even reads touch external systems):
+  - `pflow resume <target> --dry-run` warns when a real resume would need confirmation. It shows the plan without prompting or running any step. JSON output includes the warning in `diagnostics`.
   - At a terminal, resume asks for confirmation before re-running the step (default No).
   - **For AI agents** (no terminal): resume **refuses with a clear error** rather than silently repeating the side effect. Confirm with your human that re-running the step is safe, then re-run with `--force`.
 - A failed step that **never started** — it failed resolving its `${...}` templates (a typo, a missing field) before it ran — resumes without confirmation: nothing fired. A batch step whose item failed that way had already started (earlier items ran), so it still asks.

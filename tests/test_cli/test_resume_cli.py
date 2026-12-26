@@ -1173,6 +1173,7 @@ def test_dry_run_plans_the_tail_only(home, shell_wf):
     # step1 is restored, not planned; the plan is step2 → step3.
     assert "▸ step2" in out and "▸ step3" in out
     assert "▸ step1" not in out
+    assert "[step2]" in out and "requires confirmation" in out and "--force" in out
 
 
 def test_dry_run_json_carries_resume_block(home, shell_wf):
@@ -1183,12 +1184,23 @@ def test_dry_run_json_carries_resume_block(home, shell_wf):
 
     doc = json.loads(result.stdout)
     assert [e["node_id"] for e in doc["plan"]] == ["step2", "step3"]
+    (warning,) = doc["diagnostics"]
+    assert warning["severity"] == "warning"
+    assert warning["node_id"] == "step2"
+    assert "requires confirmation" in warning["message"]
     assert doc["resume"] == {
         "entry_node": "step2",
         "restored_nodes": ["step1"],
         "execution_id": exec_id,
         "entry_iteration": 1,
     }
+
+
+def test_dry_run_does_not_warn_when_confirmation_already_given(home, shell_wf):
+    exec_id = _run_to_failure(shell_wf)
+    result = _runner().invoke(cli, ["resume", exec_id, "mode=ok", "--dry-run", "--force", "--output-format", "json"])
+    assert result.exit_code == 0, result.stderr
+    assert json.loads(result.stdout)["diagnostics"] == []
 
 
 def test_dry_run_still_refuses_stale_workflow(home, shell_wf):
