@@ -8,8 +8,7 @@ between-nodes entry resolution → side-effect verdict) live in
 interactive side-effect confirm) plus flag parsing, merges the original inputs
 with any ``key=value`` overrides, and dispatches through ``run.py``'s
 ``execute_json_workflow`` so a resumed run reuses the exact same execution +
-output + trace-finalization pipeline as a normal run (it only rides a
-``resume_source`` on ``ctx.obj``). The engine seeds upstream from the source
+output + trace-finalization pipeline as a normal run. The engine seeds upstream from the source
 trace and re-enters the walk at K — see ``runtime/engine/engine.py:_prepare_resume``.
 
 Task 171 made ``resume`` a GROUP (``ResumeGroup``): the hidden ``run``
@@ -32,6 +31,7 @@ if TYPE_CHECKING:
     from pflow.core.exceptions import ResumeSideEffectConfirmationError
     from pflow.core.param_coercion import InputSource
     from pflow.execution.result import ResolvedWorkflow
+    from pflow.execution.resume_preflight import ResumePreflight
     from pflow.runtime.resume_source import PausedRun, ResumeSource
 
 logger = logging.getLogger(__name__)
@@ -141,8 +141,7 @@ def _workflow_display_name(resolved: ResolvedWorkflow) -> str | None:
 
 def _dispatch_resume(
     ctx: click.Context,
-    resolved: ResolvedWorkflow,
-    source: ResumeSource,
+    preflight: ResumePreflight,
     params: dict[str, Any],
     *,
     output_format: str,
@@ -162,6 +161,7 @@ def _dispatch_resume(
     if ctx.obj is None:
         ctx.obj = {}
 
+    resolved = preflight.resolved
     name = _workflow_display_name(resolved)
     is_library = resolved.source == "library"
 
@@ -182,8 +182,20 @@ def _dispatch_resume(
     ctx.obj["workflow_name"] = name
     ctx.obj["source_file_path"] = resolved.file_path
     ctx.obj["workflow_metadata"] = _create_workflow_metadata(name, "reused" if is_library else "unsaved")
-    # The one thing that makes this a resume: the runner threads it to the engine.
-    ctx.obj["resume_source"] = source
+    ctx.obj["resume_source"] = preflight.source
+    if dry_run and preflight.side_effect_refusal is not None:
+        from pflow.core.diagnostic import Diagnostic, Severity
+
+        refusal = preflight.side_effect_refusal
+        ctx.obj["resume_warning"] = Diagnostic(
+            severity=Severity.WARNING,
+            node_id=refusal.node_id,
+            source="resume",
+            message=(
+                f"Re-running this {refusal.node_type} step requires confirmation because its side effects may repeat. "
+                "Without a terminal, use --force only after confirming it is safe to repeat."
+            ),
+        )
 
     execute_json_workflow(ctx, resolved, None, None, params, output_format, input_sources)
 
@@ -342,8 +354,7 @@ def resume_run(
         pf = preflight_resume(target, gate_answer=gate_answer, force=force)
         approval_answer = _approval_answer(approve, auto_approve, pf.source)
 
-        # A --dry-run never runs K, so nothing can fire — the verdict is ignored.
-        # (The stale-workflow gate DID apply above: preview mirrors a real resume.)
+        # A preview reports the same verdict without prompting or running the step.
         if not dry_run and pf.side_effect_refusal is not None:
             _prompt_or_raise_side_effect(ctx, pf.side_effect_refusal, print_flag)
 
@@ -354,8 +365,7 @@ def resume_run(
         input_sources: dict[str, InputSource] = {name: "recorded" for name in recorded if name not in cli_params}
         _dispatch_resume(
             ctx,
-            pf.resolved,
-            pf.source,
+            pf,
             params,
             output_format=output_format,
             print_flag=print_flag,

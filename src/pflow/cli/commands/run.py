@@ -550,6 +550,9 @@ def _display_plan_result(
         input_sources=input_sources,
     )
 
+    if warning := ctx.obj.get("resume_warning"):
+        plan.diagnostics.append(warning)
+
     if output_format == "json":
         click.echo(json.dumps(format_plan_json(plan), indent=2, default=str))
     else:
