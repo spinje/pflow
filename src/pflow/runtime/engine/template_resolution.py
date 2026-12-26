@@ -18,6 +18,7 @@ from pflow.core.templates import (
     CONTAINER_TYPES,
     DECLARED_INPUT_TYPES_KEY,
     LIST_TYPES,
+    AutoParse,
     Reference,
     Resolution,
     TemplateResolver,
@@ -53,10 +54,20 @@ def _runtime_base_type(type_str: str) -> str:
     generics — see ``core.templates.is_type_compatible``) but silently fail to
     JSON-auto-parse at runtime (issue #460 / PR #461).
 
-    Unions are left intact — they are never auto-parsed, and collapsing
-    ``list[str]|str`` to ``list`` would wrongly start parsing them.
+    Preserve every union member so ``list[str]|str`` can still accept text.
     """
     return type_str if "|" in type_str else outer_base_type(type_str)
+
+
+def _auto_parse_target(expected_type: str | None) -> AutoParse:
+    """A union accepts JSON text as a container only if it has that shape and no text alternative."""
+    if not expected_type or "|" not in expected_type:
+        # Single containers parse both shapes so a mismatch gets the existing shape diagnostic.
+        return expected_type in CONTAINER_TYPES
+    members = {outer_base_type(member) for member in expected_type.split("|")}
+    if members & {"str", "string", "any"}:
+        return False
+    return tuple(list if name in LIST_TYPES else dict for name in members & CONTAINER_TYPES)
 
 
 def build_type_cache(interface_metadata: dict[str, Any] | None) -> dict[str, str]:
@@ -362,7 +373,7 @@ def resolve_templates(  # noqa: C901
                 template,
                 context,
                 auto_parse=(isinstance(template, (dict, list)) and parses_leaves(template_config, key))
-                or (is_simple_template and template_config.expected_types.get(key) in CONTAINER_TYPES),
+                or (is_simple_template and _auto_parse_target(template_config.expected_types.get(key))),
             )
             resolved_value = resolution.value
 

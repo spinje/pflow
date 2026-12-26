@@ -160,23 +160,23 @@ def _non_null_branches(root: dict, schema: dict) -> list[dict]:
 def _param_type(root: dict, schema: dict, depth: int) -> str:
     """The registry type of a concrete schema: ``str``, ``dict``, ``list[str]``, ``list[dict]``, ``int|str``.
 
-    An ``anyOf`` / ``oneOf`` union names each distinct non-null member — ``str`` when one member is
+    A type list or an ``anyOf`` / ``oneOf`` union names each distinct non-null member — ``str`` when one member is
     text, the member itself when there is one distinct member (two object branches). No declared
     shape and no constraint (``{}``) accepts anything: ``any``; any other schema without a shape (an
     ``enum``, a ``pattern``), or a type name outside JSON Schema, keeps the text fallback ``str``.
     """
     declared = schema.get("type")
     if isinstance(declared, list):
-        # Its first non-null member, never a union: the runtime cannot parse JSON text into a
-        # union, so ``["object", "array"]`` as ``dict|list`` would stop parsing what ``dict`` parses.
-        declared = next((t for t in declared if t != "null"), "null")
+        # Keep item types on an array member, just as in a single-type schema.
+        members = [
+            _param_type(root, {**schema, "type": t}, depth) for t in declared if isinstance(t, str) and t != "null"
+        ]
+        return _union(members) if members else _PYTHON_TYPE_NAMES["null"]
     if isinstance(declared, str):
         name = _PYTHON_TYPE_NAMES.get(declared, "str")
     elif depth < _MAX_PARAM_DEPTH and (branches := _non_null_branches(root, schema)):
         members = [_param_type(root, _concrete_schema(root, branch), depth + 1) for branch in branches]
-        # The runtime turns an object into JSON text for a ``str`` param but hands a union its value
-        # as is, so a union that text satisfies reads as ``str``.
-        return "str" if "str" in members else _union(members)
+        return _union(members)
     elif "properties" in schema:
         name = "dict"
     elif "items" in schema:
@@ -192,7 +192,8 @@ def _param_type(root: dict, schema: dict, depth: int) -> str:
 
 
 def _union(names: list[str]) -> str:
-    return "|".join(dict.fromkeys(names))
+    # Only a str param serializes a structured value as text. Prefer it when the tool accepts text.
+    return "str" if "str" in names else "|".join(dict.fromkeys(names))
 
 
 def _structure(root: dict, schema: dict, depth: int) -> dict[str, Any]:

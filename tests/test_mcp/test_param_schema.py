@@ -106,9 +106,11 @@ ROWS: list[tuple[str, dict[str, Any], bool, str, str, bool]] = [
     ("literal", {"enum": ["a", "b"], "type": "string"}, True, "str", "str", True),
     ("enum_ref", {"$ref": "#/$defs/Color"}, True, "str", "str", True),
     ("dict", {"additionalProperties": {"type": "integer"}, "type": "object"}, True, "dict", "dict", True),
-    # A ``type`` list keeps its first non-null member: the runtime cannot parse JSON text into a union.
+    # JSON Schema type lists follow the same rules as anyOf and oneOf.
     ("type_list", {"type": ["string", "integer"]}, True, "str", "str", True),
-    ("object_or_array", {"type": ["object", "array"]}, True, "dict", "dict", True),
+    ("object_or_array", {"type": ["object", "array"]}, True, "dict", "dict|list", True),
+    ("int_or_object", {"type": ["integer", "object", "null"]}, True, "int", "int|dict", True),
+    ("mixed_text", {"type": ["object", "string"]}, True, "dict", "str", True),
     # A union text satisfies stays ``str``: the runtime turns an object into text for ``str`` only.
     ("int_or_str", {"anyOf": [{"type": "integer"}, {"type": "string"}]}, True, "str", "str", True),
     # A schema with constraints but no shape keeps the text fallback; only ``{}`` is ``any``.
@@ -270,6 +272,12 @@ def test_self_referencing_schema_stops_at_the_depth_cap() -> None:
             "list",
             id="list-of-union",
         ),
+        pytest.param({"type": ["null"]}, "None", id="null-only"),
+        pytest.param(
+            {"type": ["integer", "array", "null"], "items": {"type": "string"}},
+            "int|list[str]",
+            id="type-list-with-items",
+        ),
         # Not a JSON Schema type: the long-standing text fallback.
         pytest.param({"type": "quantum"}, "str", id="unknown-type"),
         # A reference cycle through a combinator terminates, on the text fallback.
@@ -337,6 +345,8 @@ def synced_server(tmp_path: Path) -> None:
         "fill": FILL_SCHEMA,
         "model": _tool_schema({"$ref": "#/$defs/Field"}),
         "optional_model": _tool_schema({"anyOf": [{"$ref": "#/$defs/Field"}, {"type": "null"}]}, required=False),
+        "int_or_model": _tool_schema({"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/Field"}]}),
+        "type_list": _tool_schema({"type": ["integer", "object"]}),
         "int_or_str": _tool_schema({"anyOf": [{"type": "integer"}, {"type": "string"}]}),
     }
     script = tmp_path / "param_server.py"
@@ -391,7 +401,16 @@ SHELL_SOURCE = """- type: shell\n\n```shell command\nprintf '%s' '{"name": "a", 
 
 
 @pytest.mark.usefixtures("synced_server")
-@pytest.mark.parametrize(("tool", "received"), [("model", "dict"), ("optional_model", "dict"), ("int_or_str", "str")])
+@pytest.mark.parametrize(
+    ("tool", "received"),
+    [
+        ("model", "dict"),
+        ("optional_model", "dict"),
+        ("int_or_model", "dict"),
+        ("type_list", "dict"),
+        ("int_or_str", "str"),
+    ],
+)
 @pytest.mark.parametrize(
     ("source", "field"), [(CODE_SOURCE, "result"), (SHELL_SOURCE, "stdout")], ids=["code", "shell"]
 )

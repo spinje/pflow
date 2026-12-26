@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 # ── Rules ────────────────────────────────────────────────────────────────────
 
+AutoParse = bool | tuple[type[dict] | type[list], ...]
 CONTAINER_TYPES = frozenset({"dict", "object", "list", "array"})  # JSON auto-parse targets
 LIST_TYPES = frozenset({"list", "array"})  # index access targets
 TRAVERSABLE_TYPES = frozenset({"dict", "object", "any", "str", "string"})  # a path may walk into (str: JSON)
@@ -764,7 +765,9 @@ class Resolution:
         )
 
 
-def resolve(value: Any, context: Mapping[str, Any], *, auto_parse: bool = False, embedded: bool = False) -> Resolution:
+def resolve(
+    value: Any, context: Mapping[str, Any], *, auto_parse: AutoParse = False, embedded: bool = False
+) -> Resolution:
     """Resolve every template in ``value`` against ``context``.
 
     A string: a simple template yields its value, type preserved; otherwise one
@@ -773,7 +776,8 @@ def resolve(value: Any, context: Mapping[str, Any], *, auto_parse: bool = False,
     re-scanned. No top-level JSON auto-parse. Dicts and lists recurse, keys
     untouched. ``auto_parse=True`` adds ``resolve_nested``'s leaf rule at every
     string leaf, the top-level one included: a simple template's resolved
-    JSON-container string is parsed. ``embedded=True`` reads every string leaf as
+    JSON-container string is parsed. A tuple limits parsing to the listed container
+    types. ``embedded=True`` reads every string leaf as
     embedded code (``embedded_code``): only its JSON inserts are filled in. Other
     values pass through unchanged.
     """
@@ -791,7 +795,7 @@ def resolve(value: Any, context: Mapping[str, Any], *, auto_parse: bool = False,
     return Resolution(value)
 
 
-def _resolve_simple(template: Template, context: Mapping[str, Any], auto_parse: bool) -> Resolution:
+def _resolve_simple(template: Template, context: Mapping[str, Any], auto_parse: AutoParse) -> Resolution:
     expression = template.expressions[0]
     found, value, operand = _evaluate(expression, context)
     if not found:
@@ -802,12 +806,15 @@ def _resolve_simple(template: Template, context: Mapping[str, Any], auto_parse: 
     declared = isinstance(operand, Reference) and _declared_typed(context, operand.root)
     if auto_parse and isinstance(value, str) and not declared:
         success, parsed = try_parse_json(value)
-        if success and isinstance(parsed, (dict, list)):
+        containers = auto_parse if isinstance(auto_parse, tuple) else (dict, list)
+        if success and isinstance(parsed, containers):
             return Resolution(parsed)
     return Resolution(value)
 
 
-def _resolve_string(template: Template, context: Mapping[str, Any], auto_parse: bool, embedded: bool) -> Resolution:
+def _resolve_string(
+    template: Template, context: Mapping[str, Any], auto_parse: AutoParse, embedded: bool
+) -> Resolution:
     if template.is_simple:
         return _resolve_simple(template, context, auto_parse)
 

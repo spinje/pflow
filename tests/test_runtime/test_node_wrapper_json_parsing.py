@@ -11,6 +11,7 @@ import json
 
 import pytest
 
+from pflow.core.templates import DECLARED_INPUT_TYPES_KEY
 from pflow.runtime.engine.template_resolution import (
     build_type_cache,
     resolve_templates,
@@ -194,10 +195,34 @@ class TestParameterizedGenericJsonParsing:
     def test_union_with_generic_is_not_collapsed(self):
         """A union containing a generic stays a union (no auto-parse) — not collapsed to list."""
         interface = {"params": [{"key": "p", "type": "list[str]|str"}]}
-        # The runtime never auto-parses unions; the value must pass through unchanged.
         result = _resolve({"p": "${x}"}, {"x": '["a", "b"]'}, interface)
 
         assert result["p"] == '["a", "b"]'
+
+
+@pytest.mark.parametrize(
+    ("target", "value", "expected"),
+    [
+        ("int|dict", '{"a": 1}', {"a": 1}),
+        ("list[int]|bool", "[1, 2]", [1, 2]),
+        ("object | array", "[3]", [3]),
+        ("object | array", '{"a": 1}', {"a": 1}),
+        ("int|dict", "[1, 2]", "[1, 2]"),
+        ("dict|str", '{"a": 1}', '{"a": 1}'),
+        ("int|list", "42", "42"),
+    ],
+)
+def test_simple_template_parses_only_matching_union_containers(target, value, expected):
+    interface = {"params": [{"key": "p", "type": target}]}
+
+    assert _resolve({"p": "${x}"}, {"x": value}, interface)["p"] == expected
+
+
+def test_container_union_preserves_declared_input_text():
+    interface = {"params": [{"key": "p", "type": "int|dict"}]}
+    shared = {"x": '{"a": 1}', DECLARED_INPUT_TYPES_KEY: {"x": "string"}}
+
+    assert _resolve({"p": "${x}"}, shared, interface)["p"] == shared["x"]
 
 
 class TestComplexTemplateNoParsing:
