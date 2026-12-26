@@ -9,7 +9,13 @@ matching the CLI's outer ``except Exception`` in ``cli/commands/run.py``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
+import signal
+import stat
+from collections.abc import AsyncIterator
+from contextlib import ExitStack
 from io import TextIOWrapper
 from typing import Any
 
@@ -157,6 +163,39 @@ def _build_unknown_resource_diagnostic(uri: Any, available_uris: list[str]) -> D
     )
 
 
+class _ProtocolInput(anyio.AsyncFile[str]):
+    """Let a stdio session stop while the client still holds the pipe open."""
+
+    def __init__(self, stream: TextIOWrapper, session: anyio.CancelScope) -> None:
+        super().__init__(stream)
+        self._session = session
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        fd = self.wrapped.fileno()
+        if os.name == "posix" and stat.S_ISFIFO(os.fstat(fd).st_mode):
+            # A worker blocked in readline keeps Python alive after SIGTERM.
+            # Wait on the pipe itself, including between fragments of a line.
+            pending = bytearray()
+            while True:
+                await anyio.wait_readable(fd)
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                lines = chunk.split(b"\n")
+                pending.extend(lines[0])
+                for part in lines[1:]:
+                    yield pending.decode("utf-8") + "\n"
+                    pending = bytearray(part)
+            if pending:
+                yield pending.decode("utf-8")
+        else:
+            async for line in super().__aiter__():
+                yield line
+        # SDK 1.x closes the response stream on EOF while tools can still
+        # be replying. Cancel their session before closing the transport.
+        self._session.cancel()
+
+
 class PflowMCP(FastMCP):
     """FastMCP subclass with a unified exception boundary.
 
@@ -249,6 +288,18 @@ class PflowMCP(FastMCP):
             # level, not as successful-looking content.
             raise ResourceError(_render_exception(original)) from original
 
+    _stdio_stack: ExitStack | None = None
+
+    def serve_stdio(self) -> None:
+        # A cancelled tool's asyncio.to_thread work can still be running.
+        # Keep stray writes off the protocol until FastMCP joins those threads.
+        with ExitStack() as stack:
+            self._stdio_stack = stack
+            try:
+                self.run("stdio")
+            finally:
+                self._stdio_stack = None
+
     async def run_stdio_async(self) -> None:
         """Serve stdio with stdin and stdout reserved for the protocol.
 
@@ -256,9 +307,22 @@ class PflowMCP(FastMCP):
         ``sys.stdout`` are, so a running workflow that reads stdin would eat protocol
         bytes, and a stray write would corrupt the protocol stream.
         """
-        with reserve_stdin() as protocol_in, reserve_stdout() as protocol_out:
-            in_stream = anyio.wrap_file(TextIOWrapper(protocol_in, encoding="utf-8"))
-            out_stream = anyio.wrap_file(TextIOWrapper(protocol_out, encoding="utf-8"))
+        with ExitStack() as local, anyio.CancelScope() as session:
+            if self._stdio_stack is not None and os.name == "posix":
+                # Raising SystemExit inside an SDK task can surface an
+                # exception group during shutdown, even with exit code zero.
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    loop.add_signal_handler(sig, session.cancel)
+                    local.callback(loop.remove_signal_handler, sig)
+            stack = self._stdio_stack or local
+            protocol_in = TextIOWrapper(stack.enter_context(reserve_stdin()), encoding="utf-8")
+            protocol_out = TextIOWrapper(stack.enter_context(reserve_stdout()), encoding="utf-8")
+            # The reservations need the underlying descriptors to restore stdio.
+            stack.callback(protocol_in.detach)
+            stack.callback(protocol_out.detach)
+            in_stream = _ProtocolInput(protocol_in, session)
+            out_stream = anyio.wrap_file(protocol_out)
             async with stdio_server(stdin=in_stream, stdout=out_stream) as (read_stream, write_stream):
                 # `_mcp_server` is FastMCP's private low-level server, renamed in SDK 2.x, so
                 # this breaks loudly at the #644 migration. DELETE this override then, both
