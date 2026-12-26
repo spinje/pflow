@@ -12,10 +12,14 @@ subprocesses: the contract is about file descriptors, which in-process runners
 from __future__ import annotations
 
 import json
+import os
 import queue
 import subprocess
 import sys
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -118,15 +122,11 @@ def _drain(stream: Any, sink: queue.Queue[str]) -> None:
         sink.put(line)
 
 
-def _mcp_session(
-    workflow: Path, env: dict[str, str], wait_for: set[int]
-) -> tuple[dict[int, dict[str, Any]], list[str], str]:
-    """Execute ``workflow`` over a raw ``mcp serve`` session, then ping (id 3).
-
-    The ping is queued while the workflow runs, so a workflow that reads the
-    server's stdin would consume it. Returns responses by id, the protocol lines
-    left after them, and stderr.
-    """
+@contextmanager
+def _mcp_client(
+    workflow: Path | None, env: dict[str, str]
+) -> Iterator[tuple[subprocess.Popen[str], queue.Queue[str], queue.Queue[str]]]:
+    """Start a real server, queue initialization, an optional tool call and a ping."""
     proc = subprocess.Popen(  # noqa: S603
         [sys.executable, "-m", "pflow.cli", "mcp", "serve"],
         stdin=subprocess.PIPE,
@@ -158,19 +158,40 @@ def _mcp_session(
             },
         },
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {
+    ]
+    if workflow is not None:
+        messages.append({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
             "params": {"name": "workflow_execute", "arguments": {"workflow": str(workflow)}},
-        },
-        {"jsonrpc": "2.0", "id": 3, "method": "ping"},
-    ]
+        })
+    messages.append({"jsonrpc": "2.0", "id": 3, "method": "ping"})
     try:
         for message in messages:
             proc.stdin.write(json.dumps(message) + "\n")
         proc.stdin.flush()
 
+        yield proc, stdout_lines, stderr_lines
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for reader in readers:
+            reader.join(timeout=10)
+
+
+def _mcp_session(
+    workflow: Path, env: dict[str, str], wait_for: set[int]
+) -> tuple[dict[int, dict[str, Any]], list[str], str]:
+    """Execute ``workflow`` over a raw ``mcp serve`` session, then ping (id 3).
+
+    The ping is queued while the workflow runs, so a workflow that reads the
+    server's stdin would consume it. Returns responses by id, the protocol lines
+    left after them, and stderr.
+    """
+    with _mcp_client(workflow, env) as (proc, stdout_lines, stderr_lines):
+        assert proc.stdin is not None
         responses: dict[int, dict[str, Any]] = {}
         while not wait_for <= responses.keys():
             line = stdout_lines.get(timeout=120)
@@ -179,10 +200,6 @@ def _mcp_session(
                 responses[decoded["id"]] = decoded
         proc.stdin.close()
         assert proc.wait(timeout=30) == 0
-    finally:
-        proc.kill()
-    for reader in readers:
-        reader.join(timeout=10)
     return responses, list(stdout_lines.queue), "".join(stderr_lines.queue)
 
 
@@ -206,3 +223,44 @@ def test_mcp_user_code_reads_eof_not_the_protocol(tmp_path: Path, prepared_subpr
     assert tool_text.startswith("✓"), tool_text
     assert "''|EOF" in tool_text
     assert responses[3]["result"] == {}  # the queued ping was answered, not consumed
+
+
+@pytest.mark.skipif(os.name != "posix", reason="terminate() sends SIGTERM only on POSIX")
+def test_mcp_sigterm_with_open_stdin(prepared_subprocess_env: dict[str, str]) -> None:
+    with _mcp_client(None, prepared_subprocess_env) as (proc, stdout, stderr):
+        assert json.loads(stdout.get(timeout=30))["id"] == 1
+        assert json.loads(stdout.get(timeout=30))["id"] == 3
+        # Keep stdin open: waiting on the next line must not block shutdown.
+        proc.terminate()
+        assert proc.wait(timeout=5) == 0
+    assert "Traceback" not in "".join(stderr.queue)
+
+
+def test_mcp_eof_during_tool_call(tmp_path: Path, prepared_subprocess_env: dict[str, str]) -> None:
+    marker = tmp_path / "running"
+    workflow = tmp_path / "waiting.pflow.md"
+    code = f"""\
+import os, time
+from pathlib import Path
+marker = Path({str(marker)!r})
+marker.touch()
+deadline = time.monotonic() + 10
+while marker.exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+os.write(1, b"FINISHED-AFTER-EOF" + bytes([10]))
+result: str = "done"
+"""
+    workflow.write_text(_code_workflow("Wait for disconnect", code), encoding="utf-8")
+    with _mcp_client(workflow, prepared_subprocess_env) as (proc, stdout, stderr):
+        deadline = time.monotonic() + 30
+        while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert marker.exists(), "".join(stderr.queue)
+        assert proc.stdin is not None
+        proc.stdin.close()
+        marker.unlink()
+        assert proc.wait(timeout=5) == 0, "".join(stderr.queue)
+    assert "FINISHED-AFTER-EOF" in "".join(stderr.queue)
+    for line in stdout.queue:
+        json.loads(line)
+    assert "Traceback" not in "".join(stderr.queue)

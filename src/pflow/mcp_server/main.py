@@ -64,7 +64,7 @@ def run_server() -> None:
     try:
         # FastMCP's run() method manages its own event loop for stdio transport
         # This is a blocking call that runs until the server shuts down
-        mcp.run("stdio")
+        mcp.serve_stdio()
     except KeyboardInterrupt:
         logger.info("Server interrupted by user")
         sys.exit(0)
