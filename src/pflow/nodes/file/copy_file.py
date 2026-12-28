@@ -11,7 +11,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
 from pflow.core.exceptions import NodeError
 from pflow.core.node import Node
 
-from .exceptions import NonRetriableError
+from .exceptions import (
+    NonRetriableError,
+    NonRetriableFileNotFoundError,
+    NonRetriableNotADirectoryError,
+)
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -72,12 +76,17 @@ class CopyFileNode(Node):
 
     def _validate_source(self, source_path: str) -> None:
         """Validate source file exists and is a file."""
-        if not os.path.exists(source_path):
-            logger.error("Source file not found", extra={"source_path": source_path, "phase": "exec"})
-            raise FileNotFoundError(f"Source file '{source_path}' does not exist")
+        try:
+            os.stat(source_path)
+        except FileNotFoundError:
+            logger.debug("Source file not found", extra={"source_path": source_path, "phase": "exec"})
+            raise NonRetriableFileNotFoundError(f"Source file '{source_path}' does not exist") from None
+        except NotADirectoryError:
+            logger.debug("Source path parent is not a directory", extra={"source_path": source_path, "phase": "exec"})
+            raise NonRetriableNotADirectoryError(f"Source path '{source_path}' is not a directory") from None
 
         if not os.path.isfile(source_path):
-            logger.error("Source is not a file", extra={"source_path": source_path, "phase": "exec"})
+            logger.debug("Source is not a file", extra={"source_path": source_path, "phase": "exec"})
             # This is a validation error that won't change with retries
             raise NonRetriableError(
                 f"Source path '{source_path}' is not a file. This node only copies files, not directories."
@@ -86,7 +95,7 @@ class CopyFileNode(Node):
     def _validate_destination(self, dest_path: str, overwrite: bool, source_path: str) -> None:
         """Validate destination doesn't exist or can be overwritten."""
         if os.path.exists(dest_path) and not overwrite:
-            logger.error(
+            logger.debug(
                 "Destination exists, overwrite not allowed",
                 extra={"source_path": source_path, "dest_path": dest_path, "phase": "exec"},
             )
@@ -105,7 +114,7 @@ class CopyFileNode(Node):
                 stat = os.statvfs(parent_dir or ".")
                 free_bytes = stat.f_bavail * stat.f_frsize
                 if free_bytes < file_size * 1.5:  # Want at least 1.5x file size
-                    logger.error(
+                    logger.debug(
                         "Insufficient disk space",
                         extra={
                             "source_path": source_path,
@@ -169,8 +178,11 @@ class CopyFileNode(Node):
         parent_dir = os.path.dirname(dest_path)
         if parent_dir:
             logger.debug("Creating parent directories", extra={"dir_path": parent_dir, "phase": "exec"})
-            # Let exceptions bubble up for retry mechanism
-            os.makedirs(parent_dir, exist_ok=True)
+            # A parent path that is not a directory will not change with retries
+            try:
+                os.makedirs(parent_dir, exist_ok=True)
+            except (NotADirectoryError, FileExistsError):
+                raise NonRetriableNotADirectoryError(f"Destination parent '{parent_dir}' is not a directory") from None
 
         # Check disk space
         self._check_disk_space(file_size, parent_dir, source_path, dest_path)
@@ -197,11 +209,11 @@ class CopyFileNode(Node):
         source_path, dest_path, _ = prep_res
 
         failure_message = (
-            "Failed to copy file without retrying deterministic error"
-            if isinstance(exc, NonRetriableError)
-            else f"Failed to copy file after {self.max_retries} attempts"
+            f"Failed to copy file after {self.max_retries} attempts"
+            if getattr(exc, "retriable", True)
+            else "Failed to copy file without retrying deterministic error"
         )
-        logger.error(
+        logger.debug(
             failure_message,
             extra={"source_path": source_path, "dest_path": dest_path, "error": str(exc), "phase": "fallback"},
         )
@@ -218,6 +230,8 @@ class CopyFileNode(Node):
             )
         elif isinstance(exc, OSError) and ("No space left" in str(exc) or "disk full" in str(exc).lower()):
             error_msg = f"Error: No space left on device when copying to '{dest_path}'."
+        elif isinstance(exc, NotADirectoryError):
+            error_msg = f"Error: Cannot copy '{source_path}' to '{dest_path}' because a parent path component is not a directory."
         else:
             error_msg = f"Error: Could not copy '{source_path}' to '{dest_path}' after {self.max_retries} attempts. {exc!s}. Check if files are locked or if there are system issues."
 
