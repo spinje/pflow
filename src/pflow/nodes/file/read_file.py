@@ -3,6 +3,7 @@
 import base64
 import logging
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -10,6 +11,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
 
 from pflow.core.exceptions import NodeError
 from pflow.core.node import Node
+
+from .exceptions import (
+    NonRetriableFileNotFoundError,
+    NonRetriableIsADirectoryError,
+    NonRetriableNotADirectoryError,
+)
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -70,10 +77,20 @@ class ReadFileNode(Node):
         """
         file_path, encoding = prep_res
 
-        # Check if file exists
-        if not os.path.exists(file_path):
-            logger.error("File not found", extra={"file_path": file_path, "phase": "exec"})
-            raise FileNotFoundError(f"File '{file_path}' does not exist")
+        # Check if the path can be read. Missing files and paths that cannot be
+        # files will not change with retries, so raise non-retriable errors.
+        try:
+            file_stat = os.stat(file_path)
+        except FileNotFoundError:
+            logger.debug("File not found", extra={"file_path": file_path, "phase": "exec"})
+            raise NonRetriableFileNotFoundError(f"File '{file_path}' does not exist") from None
+        except NotADirectoryError:
+            logger.debug("Path component is not a directory", extra={"file_path": file_path, "phase": "exec"})
+            raise NonRetriableNotADirectoryError(f"'{file_path}' is not a directory") from None
+
+        if stat.S_ISDIR(file_stat.st_mode):
+            logger.debug("Path is a directory", extra={"file_path": file_path, "phase": "exec"})
+            raise NonRetriableIsADirectoryError(f"'{file_path}' is a directory")
 
         # Binary extension detection
         BINARY_EXTENSIONS = {
@@ -174,8 +191,13 @@ class ReadFileNode(Node):
         """Handle final failure after all retries with user-friendly messages."""
         file_path, encoding = prep_res
 
-        logger.error(
-            f"Failed to read file after {self.max_retries} attempts",
+        failure_message = (
+            f"Failed to read file after {self.max_retries} attempts"
+            if getattr(exc, "retriable", True)
+            else "Failed to read file without retrying deterministic error"
+        )
+        logger.debug(
+            failure_message,
             extra={"file_path": file_path, "error": str(exc), "phase": "fallback"},
         )
 
@@ -188,6 +210,8 @@ class ReadFileNode(Node):
             error_msg = f"Error: Permission denied when reading '{file_path}'. Check file permissions or run with appropriate privileges."
         elif isinstance(exc, IsADirectoryError):
             error_msg = f"Error: '{file_path}' is a directory, not a file."
+        elif isinstance(exc, NotADirectoryError):
+            error_msg = f"Error: Cannot read '{file_path}' because a parent path component is not a directory."
         else:
             error_msg = f"Error: Could not read '{file_path}' after {self.max_retries} attempts. {exc!s}. Please check if the file is locked or if there are system issues."
 

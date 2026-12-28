@@ -11,3 +11,21 @@ class NonRetriableError(PflowError):
     """
 
     retriable = False
+
+
+class NonRetriableFileNotFoundError(FileNotFoundError):
+    """A file is missing, so a retry cannot make it appear."""
+
+    retriable = False
+
+
+class NonRetriableIsADirectoryError(IsADirectoryError):
+    """A path is a directory where a file is required, so a retry cannot help."""
+
+    retriable = False
+
+
+class NonRetriableNotADirectoryError(NotADirectoryError):
+    """A parent path component is not a directory, so a retry cannot help."""
+
+    retriable = False

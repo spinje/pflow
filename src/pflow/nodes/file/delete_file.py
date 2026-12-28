@@ -90,7 +90,7 @@ class DeleteFileNode(Node):
         # Only the boolean True authorizes: a string-typed input hands on CLI `false`
         # as the truthy text "false" (#617).
         if confirm_delete is not True:
-            logger.error(
+            logger.debug(
                 "Delete not confirmed",
                 extra={"file_path": file_path, "confirm_delete": confirm_delete, "phase": "exec"},
             )
@@ -105,7 +105,7 @@ class DeleteFileNode(Node):
 
         # Check if it's actually a file (not directory)
         if not os.path.isfile(file_path):
-            logger.error("Path is not a file", extra={"file_path": file_path, "phase": "exec"})
+            logger.debug("Path is not a file", extra={"file_path": file_path, "phase": "exec"})
             # This is a validation error that won't change with retries
             raise NonRetriableError(f"Path '{file_path}' is not a file. This node only deletes files, not directories.")
 
@@ -147,7 +147,7 @@ class DeleteFileNode(Node):
             if isinstance(exc, NonRetriableError)
             else f"Failed to delete file after {self.max_retries} attempts"
         )
-        logger.error(
+        logger.debug(
             failure_message,
             extra={"file_path": file_path, "error": str(exc), "phase": "fallback"},
         )

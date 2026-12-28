@@ -12,7 +12,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
 from pflow.core.exceptions import NodeError
 from pflow.core.node import Node
 
-from .exceptions import NonRetriableError
+from .exceptions import (
+    NonRetriableError,
+    NonRetriableFileNotFoundError,
+    NonRetriableNotADirectoryError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,13 +110,18 @@ class MoveFileNode(Node):
     def _validate_move(self, source_path: str, dest_path: str, overwrite: bool) -> None:
         """Validate source and destination for move operation."""
         # Check if source exists
-        if not os.path.exists(source_path):
-            logger.error("Source file not found", extra={"source_path": source_path, "phase": "exec"})
-            raise FileNotFoundError(f"Source file '{source_path}' does not exist")
+        try:
+            os.stat(source_path)
+        except FileNotFoundError:
+            logger.debug("Source file not found", extra={"source_path": source_path, "phase": "exec"})
+            raise NonRetriableFileNotFoundError(f"Source file '{source_path}' does not exist") from None
+        except NotADirectoryError:
+            logger.debug("Source path parent is not a directory", extra={"source_path": source_path, "phase": "exec"})
+            raise NonRetriableNotADirectoryError(f"Source path '{source_path}' is not a directory") from None
 
         # Check if source is a file (not directory)
         if not os.path.isfile(source_path):
-            logger.error("Source is not a file", extra={"source_path": source_path, "phase": "exec"})
+            logger.debug("Source is not a file", extra={"source_path": source_path, "phase": "exec"})
             # This is a validation error that won't change with retries
             raise NonRetriableError(
                 f"Source path '{source_path}' is not a file. This node only moves files, not directories."
@@ -120,7 +129,7 @@ class MoveFileNode(Node):
 
         # Check if destination already exists
         if os.path.exists(dest_path) and not overwrite:
-            logger.error(
+            logger.debug(
                 "Destination exists, overwrite not allowed",
                 extra={"source_path": source_path, "dest_path": dest_path, "phase": "exec"},
             )
@@ -134,8 +143,11 @@ class MoveFileNode(Node):
         parent_dir = os.path.dirname(dest_path)
         if parent_dir:
             logger.debug("Creating parent directories", extra={"dir_path": parent_dir, "phase": "exec"})
-            # Let exceptions bubble up for retry mechanism
-            os.makedirs(parent_dir, exist_ok=True)
+            # A parent path that is not a directory will not change with retries
+            try:
+                os.makedirs(parent_dir, exist_ok=True)
+            except (NotADirectoryError, FileExistsError):
+                raise NonRetriableNotADirectoryError(f"Destination parent '{parent_dir}' is not a directory") from None
 
     def exec(self, prep_res: tuple[str, str, bool]) -> str:
         """
@@ -202,11 +214,11 @@ class MoveFileNode(Node):
         source_path, dest_path, _ = prep_res
 
         failure_message = (
-            "Failed to move file without retrying deterministic error"
-            if isinstance(exc, NonRetriableError)
-            else f"Failed to move file after {self.max_retries} attempts"
+            f"Failed to move file after {self.max_retries} attempts"
+            if getattr(exc, "retriable", True)
+            else "Failed to move file without retrying deterministic error"
         )
-        logger.error(
+        logger.debug(
             failure_message,
             extra={"source_path": source_path, "dest_path": dest_path, "error": str(exc), "phase": "fallback"},
         )
@@ -223,6 +235,8 @@ class MoveFileNode(Node):
             )
         elif isinstance(exc, OSError) and ("No space left" in str(exc) or "disk full" in str(exc).lower()):
             error_msg = f"Error: No space left on device when moving to '{dest_path}'."
+        elif isinstance(exc, NotADirectoryError):
+            error_msg = f"Error: Cannot move '{source_path}' to '{dest_path}' because a parent path component is not a directory."
         else:
             error_msg = f"Error: Could not move '{source_path}' to '{dest_path}' after {self.max_retries} attempts. {exc!s}. Check if files are locked or if there are system issues."
 

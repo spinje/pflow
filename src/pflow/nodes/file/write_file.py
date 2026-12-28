@@ -121,7 +121,7 @@ class WriteFileNode(Node):
             free_bytes = stat.f_bavail * stat.f_frsize
             content_bytes = len(content.encode(encoding))
             if free_bytes < content_bytes * 2:  # Want at least 2x content size
-                logger.error(
+                logger.debug(
                     "Insufficient disk space",
                     extra={
                         "file_path": file_path,
@@ -282,7 +282,7 @@ class WriteFileNode(Node):
         """Handle final failure after all retries with user-friendly messages."""
         _, file_path, _, _append, _ = prep_res
 
-        logger.error(
+        logger.debug(
             f"Failed to write file after {self.max_retries} attempts",
             extra={"file_path": file_path, "error": str(exc), "phase": "fallback"},
         )
